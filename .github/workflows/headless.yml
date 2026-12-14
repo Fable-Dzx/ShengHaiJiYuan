@@ -6,11 +6,12 @@ on:
     paths:
       - '*.mrpack'
       - '.github/workflows/headless.yml'
+      - '.github/scripts/download_mods.py'
 
 jobs:
   worldgen-test:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
 
     steps:
       - name: Checkout repository
@@ -25,13 +26,14 @@ jobs:
       - name: Prepare workspace
         run: mkdir -p server
 
-      - name: Parallel Install Forge & Download Server Mods
+      - name: Parallel Install Forge & Download Mods
         run: |
+          set -euo pipefail
           echo ">>> 并行任务启动：Forge 安装 + mrpack 解析下载"
 
-          # Task A: 下载 Minecraft 原版 server.jar + 安装 Forge 服务端
+          # Task A: 安装 Forge 服务端
           (
-            set -e
+            set -euo pipefail
             cd server
             echo "[A] 下载 1.20.1 原版 server.jar"
             wget -q -O server.jar https://piston-data.mojang.com/v1/objects/84194a2f286ef7c14ed7ce0090dba59902951553/server.jar || true
@@ -39,28 +41,33 @@ jobs:
             echo "[A] 下载 Forge 47.4.28 安装器"
             wget -q -O forge-installer.jar https://maven.minecraftforge.net/net/minecraftforge/forge/1.20.1-47.4.28/forge-1.20.1-47.4.28-installer.jar
 
-            echo "[A] 安装 Forge Server (静默模式，避免 HeadlessException)"
-            java -Djava.awt.headless=true -jar forge-installer.jar --installServer
+            echo "[A] 以无头模式安装 Forge Server"
+            java -Djava.awt.headless=true -jar forge-installer.jar --installServer > forge_install.log 2>&1 || {
+              echo "[A] Forge 安装失败，日志尾部："
+              tail -n 120 forge_install.log || true
+              exit 1
+            }
 
-            if [ -f run.sh ]; then
-              chmod +x run.sh
-              echo "[A] Forge 安装完成，run.sh 已生成"
-            else
-              echo "[A] 未找到 run.sh，列出目录："
+            if [ ! -f run.sh ]; then
+              echo "[A] 未找到 run.sh，安装失败。目录内容："
               ls -la
               exit 1
             fi
+            chmod +x run.sh
+            echo "[A] Forge 安装完成，run.sh 已生成"
           ) &
           PID_A=$!
 
-          # Task B: 解压 mrpack，解析 index，并多线程下载服务端模组
+          # Task B: 解压 mrpack 并下载模组/复制 overrides
           (
-            set -e
+            set -euo pipefail
             MRPACK_FILE=$(ls *.mrpack | head -n 1)
             echo "[B] 使用整合包: $MRPACK_FILE"
             rm -rf extracted_pack
             mkdir -p extracted_pack
             unzip -q -o "$MRPACK_FILE" -d extracted_pack
+            python3 .github/scripts/download_mods.py
+            echo "[B] 模组与配置准备完成"
           ) &
           PID_B=$!
 
@@ -68,12 +75,10 @@ jobs:
           wait $PID_B
           echo ">>> 并行准备阶段全部完成"
 
-      - name: Download Server Mods (Python Script)
-        run: python .github/scripts/download_mods.py
-
       - name: Run Server & Trigger Worldgen
         continue-on-error: true
         run: |
+          set +e
           cd server
 
           cat > eula.txt << 'EULA'
@@ -82,7 +87,7 @@ jobs:
 
           cat > server.properties << 'PROPS'
           level-name=world
-          level-type=minecraft:normal
+          level-type=minecraft\:normal
           level-seed=20261212
           generate-structures=true
           online-mode=false
@@ -90,19 +95,21 @@ jobs:
           spawn-monsters=false
           spawn-animals=false
           spawn-npcs=false
+          spawn-protection=0
           view-distance=6
           simulation-distance=4
           max-tick-time=-1
+          sync-chunk-writes=false
           enable-rcon=false
           PROPS
 
           cat > user_jvm_args.txt << 'JVM'
-          -Xms5G
-          -Xmx5G
+          -Xms6G
+          -Xmx6G
           -Djava.awt.headless=true
           JVM
 
-          rm -f cmd_pipe
+          rm -f cmd_pipe console.log
           mkfifo cmd_pipe
 
           bash run.sh nogui < cmd_pipe > console.log 2>&1 &
@@ -111,8 +118,8 @@ jobs:
 
           echo "等待服务端启动..."
           READY=0
-          for i in $(seq 1 120); do
-            if grep -q 'Done (' console.log; then
+          for i in $(seq 1 150); do
+            if grep -q 'Done (' console.log 2>/dev/null; then
               READY=1
               echo "服务端已就绪"
               break
@@ -126,47 +133,56 @@ jobs:
 
           if [ "$READY" -ne 1 ]; then
             echo "服务端未成功启动，日志尾部："
-            tail -n 120 console.log || true
+            tail -n 160 console.log || true
+            if ls crash-reports/*.txt >/dev/null 2>&1; then
+              echo "=== Crash report ==="
+              cat crash-reports/*.txt | tail -n 160 || true
+            fi
             kill $SERVER_PID 2>/dev/null || true
             exit 1
           fi
 
-          echo ">>> 并行排队多维度区块生成（每块区域 <=256 区块）"
+          echo ">>> 排队多维度区块生成"
 
+          # 主世界 24x24 区块左右区域，拆成 4 个象限
           echo "execute in minecraft:overworld run forceload add -192 -192 -16 -16" >&3
           echo "execute in minecraft:overworld run forceload add 0 -192 176 -16" >&3
           echo "execute in minecraft:overworld run forceload add -192 0 -16 176" >&3
           echo "execute in minecraft:overworld run forceload add 0 0 176 176" >&3
 
+          # 下界：触发 Incendium / 堡垒等
           echo "execute in minecraft:the_nether run forceload add -128 -128 0 0" >&3
           echo "execute in minecraft:the_nether run forceload add 0 -128 128 0" >&3
           echo "execute in minecraft:the_nether run forceload add -128 0 0 128" >&3
           echo "execute in minecraft:the_nether run forceload add 0 0 128 128" >&3
 
+          # 末地：触发 Nullscape / 末地城
           echo "execute in minecraft:the_end run forceload add -128 -128 0 0" >&3
           echo "execute in minecraft:the_end run forceload add 0 -128 128 0" >&3
           echo "execute in minecraft:the_end run forceload add -128 0 0 128" >&3
           echo "execute in minecraft:the_end run forceload add 0 0 128 128" >&3
 
+          # 模组维度
           echo "execute in undergarden:undergarden run forceload add -96 -96 0 0" >&3
           echo "execute in undergarden:undergarden run forceload add 0 0 96 96" >&3
           echo "execute in deeperdarker:otherside run forceload add -96 -96 0 0" >&3
           echo "execute in deeperdarker:otherside run forceload add 0 0 96 96" >&3
 
+          # 强制结构查找
           echo "locate structure minecraft:stronghold" >&3
           echo "locate structure minecraft:village_plains" >&3
           echo "execute in minecraft:the_nether run locate structure minecraft:fortress" >&3
           echo "execute in minecraft:the_end run locate structure minecraft:end_city" >&3
 
-          echo "等待区块与结构生成 240 秒..."
-          sleep 240
+          echo "等待区块与结构生成 300 秒..."
+          sleep 300
 
           echo "保存并停止服务端..."
           echo "save-all flush" >&3
           sleep 10
           echo "stop" >&3
 
-          for i in $(seq 1 24); do
+          for i in $(seq 1 30); do
             if ! kill -0 $SERVER_PID 2>/dev/null; then
               echo "服务端已停止"
               break
@@ -177,6 +193,8 @@ jobs:
           if kill -0 $SERVER_PID 2>/dev/null; then
             echo "强制结束服务端"
             kill $SERVER_PID 2>/dev/null || true
+            sleep 5
+            kill -9 $SERVER_PID 2>/dev/null || true
           fi
 
       - name: Analyze Worldgen Logs
@@ -187,7 +205,11 @@ jobs:
 
           LOG="server/console.log"
           if [ ! -f "$LOG" ]; then
-            echo "❌ 未找到 console.log" >> $GITHUB_STEP_SUMMARY
+            LOG="server/logs/latest.log"
+          fi
+
+          if [ ! -f "$LOG" ]; then
+            echo "❌ 未找到 console.log / latest.log" >> $GITHUB_STEP_SUMMARY
             exit 0
           fi
 
@@ -206,6 +228,11 @@ jobs:
           fi
 
           echo "" >> $GITHUB_STEP_SUMMARY
+          echo "### Forge 安装日志尾部" >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+          tail -n 60 server/forge_install.log >> $GITHUB_STEP_SUMMARY 2>/dev/null || true
+          echo '```' >> $GITHUB_STEP_SUMMARY
+
           echo "### Paxi 数据包加载日志" >> $GITHUB_STEP_SUMMARY
           echo '```' >> $GITHUB_STEP_SUMMARY
           grep -i 'paxi' "$LOG" | tail -n 40 >> $GITHUB_STEP_SUMMARY || true
@@ -213,12 +240,22 @@ jobs:
 
           echo "### 维度 / 结构命令返回" >> $GITHUB_STEP_SUMMARY
           echo '```' >> $GITHUB_STEP_SUMMARY
-          grep -E -i 'The nearest|Unknown dimension|Unknown structure|Could not|forceload' "$LOG" | tail -n 60 >> $GITHUB_STEP_SUMMARY || true
+          grep -E -i 'The nearest|Unknown dimension|Unknown structure|Could not|forceload' "$LOG" | tail -n 80 >> $GITHUB_STEP_SUMMARY || true
           echo '```' >> $GITHUB_STEP_SUMMARY
 
           echo "### 世界生成相关错误 / 警告摘录" >> $GITHUB_STEP_SUMMARY
           echo '```' >> $GITHUB_STEP_SUMMARY
-          grep -E -i 'ERROR|Exception|Caused by|Failed|Could not|Unknown|Structure|Feature|Biome|WorldGen|datapack|Registry|Mixin|Terralith|Incendium|Nullscape|DungeonsArise|Yungs|Undergarden|DeeperDarker' "$LOG" | tail -n 150 >> $GITHUB_STEP_SUMMARY || true
+          grep -E -i 'ERROR|Exception|Caused by|Failed|Could not|Unknown|Structure|Feature|Biome|WorldGen|datapack|Registry|Mixin|Terralith|Incendium|Nullscape|DungeonsArise|Yungs|Undergarden|DeeperDarker' "$LOG" | tail -n 160 >> $GITHUB_STEP_SUMMARY || true
+          echo '```' >> $GITHUB_STEP_SUMMARY
+
+          echo "### KubeJS 日志" >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+          if [ -d server/logs/kubejs ]; then
+            ls server/logs/kubejs >> $GITHUB_STEP_SUMMARY
+            grep -R -i 'error\|exception\|failed' server/logs/kubejs | tail -n 80 >> $GITHUB_STEP_SUMMARY || true
+          else
+            echo "未找到 server/logs/kubejs" >> $GITHUB_STEP_SUMMARY
+          fi
           echo '```' >> $GITHUB_STEP_SUMMARY
 
           echo "" >> $GITHUB_STEP_SUMMARY
@@ -231,6 +268,7 @@ jobs:
           name: worldgen-logs
           path: |
             server/console.log
+            server/forge_install.log
             server/logs/
             server/crash-reports/
           retention-days: 5
