@@ -1,0 +1,298 @@
+name: Test WorldGen (Headless Server)
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '*.mrpack'
+      - '.github/workflows/headless.yml'
+
+jobs:
+  worldgen-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Prepare workspace
+        run: mkdir -p server
+
+      - name: Parallel Install Forge & Download Server Mods
+        run: |
+          echo ">>> 并行任务启动：Forge 安装 + mrpack 解析下载"
+
+          # Task A: 下载 Minecraft 原版 server.jar + 安装 Forge 服务端
+          (
+            set -e
+            cd server
+            echo "[A] 下载 1.20.1 原版 server.jar"
+            wget -q -O server.jar https://piston-data.mojang.com/v1/objects/84194a2f286ef7c14ed7ce0090dba59902951553/server.jar || true
+
+            echo "[A] 下载 Forge 47.4.28 安装器"
+            wget -q -O forge-installer.jar https://maven.minecraftforge.net/net/minecraftforge/forge/1.20.1-47.4.28/forge-1.20.1-47.4.28-installer.jar
+
+            echo "[A] 安装 Forge Server"
+            java -jar forge-installer.jar --installServer
+
+            if [ -f run.sh ]; then
+              chmod +x run.sh
+              echo "[A] Forge 安装完成，run.sh 已生成"
+            else
+              echo "[A] 未找到 run.sh，列出目录："
+              ls -la
+              exit 1
+            fi
+          ) &
+          PID_A=$!
+
+          # Task B: 解压 mrpack，解析 index，并多线程下载服务端模组
+          (
+            set -e
+            MRPACK_FILE=$(ls *.mrpack | head -n 1)
+            echo "[B] 使用整合包: $MRPACK_FILE"
+            rm -rf extracted_pack
+            mkdir -p extracted_pack
+            unzip -q -o "$MRPACK_FILE" -d extracted_pack
+
+            python - << 'EOF'
+import json, os, shutil, urllib.request, concurrent.futures
+
+pack_dir = "extracted_pack"
+target_dir = "server"
+
+with open(os.path.join(pack_dir, "modrinth.index.json"), "r", encoding="utf-8") as f:
+    index = json.load(f)
+
+files = []
+skipped = []
+for fi in index.get("files", []):
+    if fi.get("env", {}).get("server") == "unsupported":
+        skipped.append(fi["path"])
+    else:
+        files.append(fi)
+
+print(f"[B] 服务端需要下载 {len(files)} 个文件，跳过仅客户端模组 {len(skipped)} 个")
+for p in skipped:
+    print("    [skip client-only]", p)
+
+def download(fi):
+    url = fi["downloads"][0]
+    dest = os.path.join(target_dir, fi["path"])
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    for attempt in range(3):
+        try:
+            urllib.request.urlretrieve(url, dest)
+            print("    [ok]", fi["path"])
+            return True
+        except Exception as e:
+            if attempt == 2:
+                print("    [FAIL]", fi["path"], e)
+    return False
+
+with concurrent.futures.ThreadPoolExecutor(max_workers=12) as ex:
+    results = list(ex.map(download, files))
+
+failed = results.count(False)
+print(f"[B] 模组下载完成，失败 {failed} 个")
+if failed:
+    raise SystemExit(1)
+
+overrides = os.path.join(pack_dir, "overrides")
+if os.path.exists(overrides):
+    for item in os.listdir(overrides):
+        s = os.path.join(overrides, item)
+        d = os.path.join(target_dir, item)
+        if os.path.isdir(s):
+            shutil.copytree(s, d, dirs_exist_ok=True)
+        else:
+            shutil.copy2(s, d)
+    print("[B] overrides 已复制（config / kubejs / paxi datapacks 等）")
+EOF
+
+            rm -rf extracted_pack
+            echo "[B] 模组与配置准备完成"
+          ) &
+          PID_B=$!
+
+          wait $PID_A
+          wait $PID_B
+          echo ">>> 并行准备阶段全部完成"
+
+      - name: Run Server & Trigger Worldgen
+        continue-on-error: true
+        run: |
+          cd server
+
+          # 覆盖写入服务器配置，确保是正常地形且开启结构生成
+          cat > eula.txt << 'EULA'
+          eula=true
+          EULA
+
+          cat > server.properties << 'PROPS'
+          level-name=world
+          level-type=minecraft:normal
+          level-seed=20261212
+          generate-structures=true
+          online-mode=false
+          difficulty=peaceful
+          spawn-monsters=false
+          spawn-animals=false
+          spawn-npcs=false
+          view-distance=6
+          simulation-distance=4
+          max-tick-time=-1
+          enable-rcon=false
+          PROPS
+
+          # 给 Forge run.sh 设置内存
+          cat > user_jvm_args.txt << 'JVM'
+          -Xms5G
+          -Xmx5G
+          JVM
+
+          # 用命名管道向服务端 stdin 发送命令
+          rm -f cmd_pipe
+          mkfifo cmd_pipe
+
+          bash run.sh nogui < cmd_pipe > console.log 2>&1 &
+          SERVER_PID=$!
+          exec 3> cmd_pipe
+
+          echo "等待服务端启动..."
+          READY=0
+          for i in $(seq 1 120); do
+            if grep -q 'Done (' console.log; then
+              READY=1
+              echo "服务端已就绪"
+              break
+            fi
+            if ! kill -0 $SERVER_PID 2>/dev/null; then
+              echo "服务端进程提前退出"
+              break
+            fi
+            sleep 5
+          done
+
+          if [ "$READY" -ne 1 ]; then
+            echo "服务端未成功启动，日志尾部："
+            tail -n 120 console.log || true
+            kill $SERVER_PID 2>/dev/null || true
+            exit 1
+          fi
+
+          echo ">>> 并行排队多维度区块生成（每块区域 <=256 区块）"
+
+          # 主世界 24x24 区块区域，拆成 4 个 12x12 象限并发排队
+          echo "execute in minecraft:overworld run forceload add -192 -192 -16 -16" >&3
+          echo "execute in minecraft:overworld run forceload add 0 -192 176 -16" >&3
+          echo "execute in minecraft:overworld run forceload add -192 0 -16 176" >&3
+          echo "execute in minecraft:overworld run forceload add 0 0 176 176" >&3
+
+          # 下界：触发 Incendium / 堡垒 / 要塞等
+          echo "execute in minecraft:the_nether run forceload add -128 -128 0 0" >&3
+          echo "execute in minecraft:the_nether run forceload add 0 -128 128 0" >&3
+          echo "execute in minecraft:the_nether run forceload add -128 0 0 128" >&3
+          echo "execute in minecraft:the_nether run forceload add 0 0 128 128" >&3
+
+          # 末地：触发 Nullscape / 末地城
+          echo "execute in minecraft:the_end run forceload add -128 -128 0 0" >&3
+          echo "execute in minecraft:the_end run forceload add 0 -128 128 0" >&3
+          echo "execute in minecraft:the_end run forceload add -128 0 0 128" >&3
+          echo "execute in minecraft:the_end run forceload add 0 0 128 128" >&3
+
+          # 模组维度：Undergarden 与 Deeper and Darker
+          echo "execute in undergarden:undergarden run forceload add -96 -96 0 0" >&3
+          echo "execute in undergarden:undergarden run forceload add 0 0 96 96" >&3
+          echo "execute in deeperdarker:otherside run forceload add -96 -96 0 0" >&3
+          echo "execute in deeperdarker:otherside run forceload add 0 0 96 96" >&3
+
+          # 强制结构查找，暴露结构配置 / 数据包错误
+          echo "locate structure minecraft:stronghold" >&3
+          echo "locate structure minecraft:village_plains" >&3
+          echo "execute in minecraft:the_nether run locate structure minecraft:fortress" >&3
+          echo "execute in minecraft:the_end run locate structure minecraft:end_city" >&3
+
+          echo "等待区块与结构生成 240 秒..."
+          sleep 240
+
+          echo "保存并停止服务端..."
+          echo "save-all flush" >&3
+          sleep 10
+          echo "stop" >&3
+
+          for i in $(seq 1 24); do
+            if ! kill -0 $SERVER_PID 2>/dev/null; then
+              echo "服务端已停止"
+              break
+            fi
+            sleep 5
+          done
+
+          if kill -0 $SERVER_PID 2>/dev/null; then
+            echo "强制结束服务端"
+            kill $SERVER_PID 2>/dev/null || true
+          fi
+
+      - name: Analyze Worldgen Logs
+        if: always()
+        run: |
+          echo "## 世界生成测试结果" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+
+          LOG="server/console.log"
+          if [ ! -f "$LOG" ]; then
+            echo "❌ 未找到 console.log" >> $GITHUB_STEP_SUMMARY
+            exit 0
+          fi
+
+          if grep -q 'Done (' "$LOG"; then
+            echo "✅ 服务端启动成功（出现 Done）" >> $GITHUB_STEP_SUMMARY
+          else
+            echo "❌ 服务端启动失败（未出现 Done）" >> $GITHUB_STEP_SUMMARY
+          fi
+
+          echo "" >> $GITHUB_STEP_SUMMARY
+          if ls server/crash-reports/*.txt >/dev/null 2>&1; then
+            echo "💥 发现 crash-reports：" >> $GITHUB_STEP_SUMMARY
+            ls server/crash-reports/ >> $GITHUB_STEP_SUMMARY
+          else
+            echo "✅ 无 crash-reports" >> $GITHUB_STEP_SUMMARY
+          fi
+
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "### Paxi 数据包加载日志" >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+          grep -i 'paxi' "$LOG" | tail -n 40 >> $GITHUB_STEP_SUMMARY || true
+          echo '```' >> $GITHUB_STEP_SUMMARY
+
+          echo "### 维度 / 结构命令返回" >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+          grep -E -i 'The nearest|Unknown dimension|Unknown structure|Could not|forceload' "$LOG" | tail -n 60 >> $GITHUB_STEP_SUMMARY || true
+          echo '```' >> $GITHUB_STEP_SUMMARY
+
+          echo "### 世界生成相关错误 / 警告摘录" >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+          grep -E -i 'ERROR|Exception|Caused by|Failed|Could not|Unknown|Structure|Feature|Biome|WorldGen|datapack|Registry|Mixin|Terralith|Incendium|Nullscape|DungeonsArise|Yungs|Undergarden|DeeperDarker' "$LOG" | tail -n 150 >> $GITHUB_STEP_SUMMARY || true
+          echo '```' >> $GITHUB_STEP_SUMMARY
+
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "完整日志请下载 Artifact：**worldgen-logs**" >> $GITHUB_STEP_SUMMARY
+
+      - name: Upload Logs & Crash Reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: worldgen-logs
+          path: |
+            server/console.log
+            server/logs/
+            server/crash-reports/
+          retention-days: 5
