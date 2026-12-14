@@ -39,8 +39,8 @@ jobs:
             echo "[A] 下载 Forge 47.4.28 安装器"
             wget -q -O forge-installer.jar https://maven.minecraftforge.net/net/minecraftforge/forge/1.20.1-47.4.28/forge-1.20.1-47.4.28-installer.jar
 
-            echo "[A] 安装 Forge Server"
-            java -jar forge-installer.jar --installServer
+            echo "[A] 安装 Forge Server (静默模式，避免 HeadlessException)"
+            java -Djava.awt.headless=true -jar forge-installer.jar --installServer
 
             if [ -f run.sh ]; then
               chmod +x run.sh
@@ -61,64 +61,6 @@ jobs:
             rm -rf extracted_pack
             mkdir -p extracted_pack
             unzip -q -o "$MRPACK_FILE" -d extracted_pack
-
-            python - << 'EOF'
-import json, os, shutil, urllib.request, concurrent.futures
-
-pack_dir = "extracted_pack"
-target_dir = "server"
-
-with open(os.path.join(pack_dir, "modrinth.index.json"), "r", encoding="utf-8") as f:
-    index = json.load(f)
-
-files = []
-skipped = []
-for fi in index.get("files", []):
-    if fi.get("env", {}).get("server") == "unsupported":
-        skipped.append(fi["path"])
-    else:
-        files.append(fi)
-
-print(f"[B] 服务端需要下载 {len(files)} 个文件，跳过仅客户端模组 {len(skipped)} 个")
-for p in skipped:
-    print("    [skip client-only]", p)
-
-def download(fi):
-    url = fi["downloads"][0]
-    dest = os.path.join(target_dir, fi["path"])
-    os.makedirs(os.path.dirname(dest), exist_ok=True)
-    for attempt in range(3):
-        try:
-            urllib.request.urlretrieve(url, dest)
-            print("    [ok]", fi["path"])
-            return True
-        except Exception as e:
-            if attempt == 2:
-                print("    [FAIL]", fi["path"], e)
-    return False
-
-with concurrent.futures.ThreadPoolExecutor(max_workers=12) as ex:
-    results = list(ex.map(download, files))
-
-failed = results.count(False)
-print(f"[B] 模组下载完成，失败 {failed} 个")
-if failed:
-    raise SystemExit(1)
-
-overrides = os.path.join(pack_dir, "overrides")
-if os.path.exists(overrides):
-    for item in os.listdir(overrides):
-        s = os.path.join(overrides, item)
-        d = os.path.join(target_dir, item)
-        if os.path.isdir(s):
-            shutil.copytree(s, d, dirs_exist_ok=True)
-        else:
-            shutil.copy2(s, d)
-    print("[B] overrides 已复制（config / kubejs / paxi datapacks 等）")
-EOF
-
-            rm -rf extracted_pack
-            echo "[B] 模组与配置准备完成"
           ) &
           PID_B=$!
 
@@ -126,12 +68,14 @@ EOF
           wait $PID_B
           echo ">>> 并行准备阶段全部完成"
 
+      - name: Download Server Mods (Python Script)
+        run: python .github/scripts/download_mods.py
+
       - name: Run Server & Trigger Worldgen
         continue-on-error: true
         run: |
           cd server
 
-          # 覆盖写入服务器配置，确保是正常地形且开启结构生成
           cat > eula.txt << 'EULA'
           eula=true
           EULA
@@ -152,13 +96,12 @@ EOF
           enable-rcon=false
           PROPS
 
-          # 给 Forge run.sh 设置内存
           cat > user_jvm_args.txt << 'JVM'
           -Xms5G
           -Xmx5G
+          -Djava.awt.headless=true
           JVM
 
-          # 用命名管道向服务端 stdin 发送命令
           rm -f cmd_pipe
           mkfifo cmd_pipe
 
@@ -190,31 +133,26 @@ EOF
 
           echo ">>> 并行排队多维度区块生成（每块区域 <=256 区块）"
 
-          # 主世界 24x24 区块区域，拆成 4 个 12x12 象限并发排队
           echo "execute in minecraft:overworld run forceload add -192 -192 -16 -16" >&3
           echo "execute in minecraft:overworld run forceload add 0 -192 176 -16" >&3
           echo "execute in minecraft:overworld run forceload add -192 0 -16 176" >&3
           echo "execute in minecraft:overworld run forceload add 0 0 176 176" >&3
 
-          # 下界：触发 Incendium / 堡垒 / 要塞等
           echo "execute in minecraft:the_nether run forceload add -128 -128 0 0" >&3
           echo "execute in minecraft:the_nether run forceload add 0 -128 128 0" >&3
           echo "execute in minecraft:the_nether run forceload add -128 0 0 128" >&3
           echo "execute in minecraft:the_nether run forceload add 0 0 128 128" >&3
 
-          # 末地：触发 Nullscape / 末地城
           echo "execute in minecraft:the_end run forceload add -128 -128 0 0" >&3
           echo "execute in minecraft:the_end run forceload add 0 -128 128 0" >&3
           echo "execute in minecraft:the_end run forceload add -128 0 0 128" >&3
           echo "execute in minecraft:the_end run forceload add 0 0 128 128" >&3
 
-          # 模组维度：Undergarden 与 Deeper and Darker
           echo "execute in undergarden:undergarden run forceload add -96 -96 0 0" >&3
           echo "execute in undergarden:undergarden run forceload add 0 0 96 96" >&3
           echo "execute in deeperdarker:otherside run forceload add -96 -96 0 0" >&3
           echo "execute in deeperdarker:otherside run forceload add 0 0 96 96" >&3
 
-          # 强制结构查找，暴露结构配置 / 数据包错误
           echo "locate structure minecraft:stronghold" >&3
           echo "locate structure minecraft:village_plains" >&3
           echo "execute in minecraft:the_nether run locate structure minecraft:fortress" >&3
